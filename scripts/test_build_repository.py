@@ -36,6 +36,9 @@ class AssetNameTests(unittest.TestCase):
         self.assertEqual(build.assets("rc-profiler-java", "v0.1.0"), [
             "rc-profiler-java_0.1.0-1_amd64.deb", "rc-profiler-java-0.1.0-1.x86_64.rpm",
             "rc-profiler-java_0.1.0-1_arm64.deb", "rc-profiler-java-0.1.0-1.aarch64.rpm"])
+        self.assertEqual(build.assets("rc-profiler-rust", "v0.1.0"), [
+            "rc-profiler-rust_0.1.0-1_amd64.deb", "rc-profiler-rust-0.1.0-1.x86_64.rpm",
+            "rc-profiler-rust_0.1.0-1_arm64.deb", "rc-profiler-rust-0.1.0-1.aarch64.rpm"])
 
 
 class ReleaseSelectionTests(unittest.TestCase):
@@ -69,8 +72,9 @@ class ReleaseSelectionTests(unittest.TestCase):
 
 
 class SelectReleasesTests(unittest.TestCase):
-    def both(self, cli, typescript, java=()):
-        return github(**{"rc-cli": cli, "rc-profiler-typescript": typescript, "rc-profiler-java": list(java)})
+    def both(self, cli, typescript, java=(), rust=()):
+        return github(**{"rc-cli": cli, "rc-profiler-typescript": typescript, "rc-profiler-java": list(java),
+                         "rc-profiler-rust": list(rust)})
 
     def test_the_repository_is_built_with_rc_cli_alone_until_the_other_package_has_packages(self):
         with self.both([release("rc-cli", "v0.2.0")], [release("rc-profiler-typescript", "v0.2.0", packaged=False)]):
@@ -82,7 +86,8 @@ class SelectReleasesTests(unittest.TestCase):
         with self.both([release("rc-cli", "v0.2.0")], [release("rc-profiler-typescript", "v0.3.0")]):
             selected = build.select_releases("rc-cli", "")
         self.assertEqual({name: [r["tag_name"] for r in chosen] for name, chosen in selected.items()},
-                         {"rc-cli": ["v0.2.0"], "rc-profiler-typescript": ["v0.3.0"], "rc-profiler-java": []})
+                         {"rc-cli": ["v0.2.0"], "rc-profiler-typescript": ["v0.3.0"], "rc-profiler-java": [],
+                          "rc-profiler-rust": []})
 
     def test_the_tag_is_checked_against_its_own_package_only(self):
         with self.both([release("rc-cli", "v0.2.0")], [release("rc-profiler-typescript", "v0.3.0"), release("rc-profiler-typescript", "v0.2.0", packaged=False)]):
@@ -97,7 +102,8 @@ class SelectReleasesTests(unittest.TestCase):
         with self.both([release("rc-cli", "v0.2.0")], [release("rc-profiler-typescript", "v0.3.0")], [release("rc-profiler-java", "v0.1.0")]):
             selected = build.select_releases("rc-profiler-java", "v0.1.0")
         self.assertEqual({name: [r["tag_name"] for r in chosen] for name, chosen in selected.items()},
-                         {"rc-cli": ["v0.2.0"], "rc-profiler-typescript": ["v0.3.0"], "rc-profiler-java": ["v0.1.0"]})
+                         {"rc-cli": ["v0.2.0"], "rc-profiler-typescript": ["v0.3.0"], "rc-profiler-java": ["v0.1.0"],
+                          "rc-profiler-rust": []})
 
     def test_a_java_tag_must_have_all_four_packages_and_be_stable(self):
         items = [release("rc-profiler-java", "v0.1.0"), release("rc-profiler-java", "v0.2.0", packaged=False),
@@ -108,11 +114,52 @@ class SelectReleasesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "vMAJOR.MINOR.PATCH"):
                 build.select_releases("rc-profiler-java", "v0.3.0-rc.1")
 
+    def test_the_rust_profiler_is_left_out_while_it_has_no_release(self):
+        with self.both([release("rc-cli", "v0.2.0")], [], [], []):
+            selected = build.select_releases("rc-cli", "")
+        self.assertEqual([r["tag_name"] for r in selected["rc-cli"]], ["v0.2.0"])
+        self.assertEqual(selected["rc-profiler-rust"], [])
+
+    def test_the_rust_profiler_is_included_once_it_has_packages_and_left_out_until_then(self):
+        with self.both([release("rc-cli", "v0.2.0")], [], [], [release("rc-profiler-rust", "v0.1.0", packaged=False)]):
+            self.assertEqual(build.select_releases("rc-cli", "")["rc-profiler-rust"], [])
+        with self.both([release("rc-cli", "v0.2.0")], [release("rc-profiler-typescript", "v0.3.0")],
+                       [release("rc-profiler-java", "v0.1.0")], [release("rc-profiler-rust", "v0.1.0")]):
+            selected = build.select_releases("rc-profiler-rust", "v0.1.0")
+        self.assertEqual({name: [r["tag_name"] for r in chosen] for name, chosen in selected.items()},
+                         {"rc-cli": ["v0.2.0"], "rc-profiler-typescript": ["v0.3.0"], "rc-profiler-java": ["v0.1.0"],
+                          "rc-profiler-rust": ["v0.1.0"]})
+
+    def test_a_rust_release_with_only_archives_is_left_out(self):
+        archives = {"tag_name": "v0.1.0", "draft": False, "prerelease": False, "assets": [
+            {"name": f"rc-profiler-rust_0.1.0_{target}.tar.gz"}
+            for target in ("linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64")] + [{"name": "SHA256SUMS"}]}
+        with self.both([release("rc-cli", "v0.2.0")], [], [], [archives]):
+            self.assertEqual(build.select_releases("rc-cli", "")["rc-profiler-rust"], [])
+            with self.assertRaisesRegex(ValueError, "trigger release must be stable and contain all four Linux packages of rc-profiler-rust"):
+                build.select_releases("rc-profiler-rust", "v0.1.0")
+
+    def test_a_rust_tag_must_have_all_four_packages_and_be_stable(self):
+        items = [release("rc-profiler-rust", "v0.1.0"), release("rc-profiler-rust", "v0.2.0", packaged=False),
+                 release("rc-profiler-rust", "v0.3.0-rc.1", prerelease=True)]
+        with self.both([release("rc-cli", "v0.2.0")], [], [], items):
+            with self.assertRaisesRegex(ValueError, "trigger release must be stable and contain all four Linux packages of rc-profiler-rust"):
+                build.select_releases("rc-profiler-rust", "v0.2.0")
+            with self.assertRaisesRegex(ValueError, "vMAJOR.MINOR.PATCH"):
+                build.select_releases("rc-profiler-rust", "v0.3.0-rc.1")
+
     def test_the_workflow_listens_for_every_package_and_offers_it_by_hand(self):
         workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/publish.yml").read_text()
         for name in build.PACKAGES:
             self.assertIn(f"{name}-release-published", workflow, name)
             self.assertIn(name, workflow.split("options:")[1].split("\n")[0], name)
+
+    def test_the_workflow_builds_for_the_package_that_sent_the_event(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/publish.yml").read_text()
+        mapping = workflow.split("RELEASE_PACKAGE:")[1].split("\n")[0]
+        for name in build.PACKAGES:
+            if name != "rc-cli":
+                self.assertIn(f"github.event.action == '{name}-release-published' && '{name}'", mapping, name)
 
     def test_rc_cli_is_required(self):
         with self.both([release("rc-cli", "v0.2.0", packaged=False)], [release("rc-profiler-typescript", "v0.3.0")]):
